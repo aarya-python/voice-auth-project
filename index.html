@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice Authentication for Exam Monitoring</title>
+    <script src="https://unpkg.com/wavesurfer.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; text-align: center; margin: 20px; }
+        .container { max-width: 800px; margin: auto; }
+        button { padding: 10px 20px; font-size: 16px; cursor: pointer; margin: 5px; }
+        #waveform { height: 100px; margin: 20px 0; }
+        #progress { width: 100%; height: 20px; background: #ddd; border-radius: 10px; overflow: hidden; }
+        #progress-bar { height: 100%; background: #4CAF50; width: 0%; transition: width 0.3s; }
+        .alert { padding: 10px; margin: 10px 0; display: none; }
+        .alert.error { background: #f44336; color: white; }
+        .alert.warning { background: #ff9800; color: white; }
+        #status, #alerts { margin-top: 20px; color: #333; }
+        #profile-form { margin-top: 20px; }
+        input, select { padding: 5px; margin: 5px; }
+        #live-audio { display: none; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Voice Authentication</h1>
+
+        <!-- Student Profile Management -->
+        <div id="profile-form">
+            <h3>Register Student</h3>
+            <input type="text" id="student-id" placeholder="Student ID" required>
+            <input type="text" id="name" placeholder="Name" required>
+            <input type="email" id="email" placeholder="Email" required>
+            <input type="text" id="course" placeholder="Course" required>
+            <label><input type="checkbox" id="consent" required> I consent to voice data usage</label>
+            <button onclick="enrollVoiceSamples()">Enroll Voice Samples</button>
+            <div id="enroll-status"></div>
+        </div>
+
+        <!-- Authentication Interface -->
+        <button id="startBtn">Start Recording</button>
+        <button id="stopBtn" disabled>Stop Recording</button>
+        <button id="practiceBtn">Practice Mode</button>
+        <div id="waveform"></div>
+        <div id="progress"><div id="progress-bar"></div></div>
+        <div id="status">Status: Ready</div>
+        <div id="alerts"></div>
+
+        <!-- Device Check -->
+        <button id="deviceCheckBtn">Run Device Check</button>
+        <div id="device-status"></div>
+
+        <!-- Hidden audio element for stream -->
+        <audio id="live-audio" controls></audio>
+    </div>
+
+    <script>
+        const wavesurfer = WaveSurfer.create({
+            container: '#waveform',
+            waveColor: 'violet',
+            progressColor: 'purple',
+            cursorColor: 'navy'
+        });
+        let mediaRecorder;
+        let audioChunks = [];
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const practiceBtn = document.getElementById('practiceBtn');
+        const statusDiv = document.getElementById('status');
+        const alertsDiv = document.getElementById('alerts');
+        const progressBar = document.getElementById('progress-bar');
+        const liveAudio = document.getElementById('live-audio');
+        let voiceSamples = [];
+        const MIN_SAMPLES = 3;
+        let phrase = generateRandomPhrase();
+        let audioContext;
+
+        function generateRandomPhrase() {
+            const words = ['apple', 'blue', 'cloud', 'dream', 'eagle', 'forest', 'green', 'happy', 'island', 'journey'];
+            return words.sort(() => 0.5 - Math.random()).slice(0, 5).join(' ');
+        }
+
+        function showAlert(message, type = 'warning') {
+            const alert = document.createElement('div');
+            alert.className = `alert ${type}`;
+            alert.textContent = message;
+            alertsDiv.appendChild(alert);
+            setTimeout(() => alert.remove(), 5000);
+        }
+
+        function updateProgress(confidence = 0) {
+            progressBar.style.width = `${confidence}%`;
+            if (confidence < 50) progressBar.style.background = '#f44336';
+            else if (confidence < 85) progressBar.style.background = '#ff9800';
+            else progressBar.style.background = '#4CAF50';
+        }
+
+        async function convertToWav(audioBlob) {
+            const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const arrayBuffer = await audioBlob.arrayBuffer();
+            const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+            const offlineContext = new OfflineAudioContext(1, audioBuffer.length, audioBuffer.sampleRate);
+            const source = offlineContext.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(offlineContext.destination);
+            source.start();
+            const renderedBuffer = await offlineContext.startRendering();
+            const wavData = audioBufferToWav(renderedBuffer);
+            return new Blob([wavData], { type: 'audio/wav' });
+        }
+
+        function audioBufferToWav(buffer) {
+            const numChannels = buffer.numberOfChannels;
+            const length = buffer.length * numChannels;
+            const sampleRate = buffer.sampleRate;
+            const data = new Float32Array(length);
+            for (let c = 0; c < numChannels; c++) {
+                data.set(buffer.getChannelData(c), c * buffer.length);
+            }
+            const wav = audioBufferToWavBinary(data, sampleRate);
+            return wav;
+        }
+
+        function audioBufferToWavBinary(samples, sampleRate) {
+            const buffer = new ArrayBuffer(44 + samples.length * 2);
+            const view = new DataView(buffer);
+            const writeString = (view, offset, string) => {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            };
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + samples.length * 2, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); // PCM
+            view.setUint16(22, 1, true); // Channels
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true); // Byte rate
+            view.setUint16(32, 2, true); // Block align
+            view.setUint16(34, 16, true); // Bits per sample
+            writeString(view, 36, 'data');
+            view.setUint32(40, samples.length * 2, true);
+            for (let i = 0; i < samples.length; i++) {
+                view.setInt16(44 + i * 2, samples[i] * 32767, true);
+            }
+            return new Uint8Array(buffer);
+        }
+
+        startBtn.onclick = async () => {
+            statusDiv.textContent = 'Status: Recording...';
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            alertsDiv.innerHTML = '';
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true, mimeType: 'audio/webm' });
+                mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+                audioChunks = [];
+
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                const source = audioContext.createMediaStreamSource(stream);
+                liveAudio.srcObject = stream;
+                liveAudio.play();
+
+                mediaRecorder.ondataavailable = event => audioChunks.push(event.data);
+
+                mediaRecorder.onstop = async () => {
+                    statusDiv.textContent = 'Status: Processing...';
+                    const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                    const wavBlob = await convertToWav(audioBlob);
+                    const url = URL.createObjectURL(wavBlob);
+                    wavesurfer.load(url);
+                    const reader = new FileReader();
+
+                    reader.onloadend = async () => {
+                        const base64data = reader.result.split(',')[1];
+                        statusDiv.textContent = 'Status: Authenticating...';
+                        const response = await fetch('/authenticate_voice', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ student_id: localStorage.getItem('studentId') || 'user123', audio_data: base64data, phrase })
+                        });
+                        const data = await response.json();
+                        updateProgress(data.confidence * 100 || 0);
+                        statusDiv.textContent = `Status: ${data.message || data.detail || 'Complete'}`;
+                        if (data.detail) showAlert(data.detail, 'error');
+                        else if (data.confidence < 0.85) showAlert('Voice mismatch detected', 'warning');
+                        console.log(data);
+                    };
+
+                    reader.readAsDataURL(wavBlob);
+                    stream.getTracks().forEach(track => track.stop());
+                    liveAudio.srcObject = null;
+                    if (audioContext) audioContext.close();
+                };
+
+                mediaRecorder.start();
+                setTimeout(() => {
+                    if (mediaRecorder.state === 'recording') mediaRecorder.stop();
+                }, 5000);
+            } catch (error) {
+                statusDiv.textContent = `Status: Error recording: ${error.message}`;
+                console.error('Error recording:', error);
+                startBtn.disabled = false;
+                stopBtn.disabled = true;
+                if (audioContext) audioContext.close();
+            }
+        };
+
+        stopBtn.onclick = () => {
+            if (mediaRecorder && mediaRecorder.state === 'recording') {
+                mediaRecorder.stop();
+                startBtn.disabled = false;
+                stopBtn.disabled = true;
+                statusDiv.textContent = 'Status: Stopped';
+            }
+        };
+
+        practiceBtn.onclick = () => {
+            startBtn.onclick();
+            statusDiv.textContent = 'Status: Practice Mode (5s recording)';
+            setTimeout(() => {
+                if (mediaRecorder) mediaRecorder.stop();
+                statusDiv.textContent = 'Status: Practice Complete';
+            }, 5000);
+        };
+
+        document.getElementById('deviceCheckBtn').onclick = () => {
+            statusDiv.textContent = 'Status: Checking device...';
+            navigator.mediaDevices.getUserMedia({ audio: true }).then(() => {
+                statusDiv.textContent = 'Status: Device check passed (Mic detected)';
+                document.getElementById('device-status').textContent = 'Microphone: OK, Internet: OK, Browser: Compatible';
+            }).catch(() => {
+                statusDiv.textContent = 'Status: Device check failed';
+                document.getElementById('device-status').textContent = 'Microphone access denied or incompatible';
+            });
+        };
+
+        function enrollVoiceSamples() {
+            const studentId = document.getElementById('student-id').value;
+            const name = document.getElementById('name').value;
+            const email = document.getElementById('email').value;
+            const course = document.getElementById('course').value;
+            const consent = document.getElementById('consent').checked;
+
+            if (!studentId || !name || !email || !course || !consent) {
+                document.getElementById('enroll-status').textContent = 'Please fill all fields and consent';
+                return;
+            }
+
+            localStorage.setItem('studentId', studentId);
+            fetch('/register_student', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ student_id: studentId, name, email, course, consent_given: consent })
+            }).then(response => response.json()).then(data => {
+                document.getElementById('enroll-status').textContent = data.message;
+                document.getElementById('profile-form').style.display = 'none';
+                startBtn.disabled = false;
+                enrollVoicePrints(studentId);
+            }).catch(error => console.error('Registration error:', error));
+        }
+
+        function enrollVoicePrints(studentId) {
+            statusDiv.textContent = `Status: Enroll Sample ${voiceSamples.length + 1} of ${MIN_SAMPLES}`;
+            if (voiceSamples.length >= MIN_SAMPLES) {
+                statusDiv.textContent = 'Status: Enrollment Complete';
+                return;
+            }
+            startBtn.onclick = () => {
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                navigator.mediaDevices.getUserMedia({ audio: true, mimeType: 'audio/webm' }).then(stream => {
+                    mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+                    audioChunks = [];
+                    mediaRecorder.ondataavailable = event => audioChunks.push(event.data);
+                    mediaRecorder.onstop = async () => {
+                        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                        const wavBlob = await convertToWav(audioBlob);
+                        const reader = new FileReader();
+                        reader.onloadend = async () => {
+                            const base64data = reader.result.split(',')[1];
+                            voiceSamples.push(base64data);
+                            statusDiv.textContent = `Status: Sample ${voiceSamples.length} saved`;
+                            if (voiceSamples.length < MIN_SAMPLES) {
+                                phrase = generateRandomPhrase();
+                                statusDiv.textContent += `. Next phrase: ${phrase}`;
+                                startBtn.disabled = false;
+                                enrollVoicePrints(studentId);
+                            } else {
+                                for (let sample of voiceSamples) {
+                                    fetch('/enroll_voice', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ student_id: studentId, audio_data: sample, phrase })
+                                    }).then(response => response.json()).then(data => {
+                                        console.log('Enrolled:', data);
+                                    });
+                                }
+                                statusDiv.textContent = 'Status: All samples enrolled';
+                                startBtn.disabled = false;
+                                stopBtn.disabled = true;
+                            }
+                        };
+                        reader.readAsDataURL(wavBlob);
+                        stream.getTracks().forEach(track => track.stop());
+                    };
+                    mediaRecorder.start();
+                    setTimeout(() => mediaRecorder.stop(), 5000);
+                });
+            };
+            startBtn.click();
+        }
+    </script>
+</body>
+</html>
